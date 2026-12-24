@@ -2,6 +2,7 @@ package dbops
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"regexp"
 	"slices"
@@ -21,6 +22,8 @@ type fakeClickhouse struct {
 	defaults []string
 	alters   []string
 }
+
+const testUser = "user1"
 
 var (
 	alterRe     = regexp.MustCompile("DEFAULT ROLE (.*?)( ON CLUSTER .*)?;$")
@@ -50,7 +53,7 @@ func (f *fakeClickhouse) Select(_ context.Context, qry string, callback func(cli
 	row := clickhouseclient.Row{}
 
 	if strings.Contains(qry, "role_grants") {
-		user := "user1"
+		user := testUser
 		row.Set("granted_role_name", grantedRole.FindStringSubmatch(qry)[1])
 		row.Set("user_name", &user)
 		row.Set("role_name", (*string)(nil))
@@ -67,17 +70,17 @@ func (f *fakeClickhouse) Select(_ context.Context, qry string, callback func(cli
 	if f.all {
 		all = 1
 	}
-	list := "[]"
-	if len(f.defaults) > 0 {
-		list = "['" + strings.Join(f.defaults, "','") + "']"
-	}
+	list, err := json.Marshal(append([]string{}, f.defaults...))
 	f.mu.Unlock()
+	if err != nil {
+		return err
+	}
 
 	// Widen the window between reading and writing the default roles.
 	time.Sleep(5 * time.Millisecond)
 
 	row.Set("default_roles_all", all)
-	row.Set("default_roles_list", list)
+	row.Set("default_roles_list", string(list))
 	// Two shards returning the same data.
 	if err := callback(row); err != nil {
 		return err
@@ -86,7 +89,7 @@ func (f *fakeClickhouse) Select(_ context.Context, qry string, callback func(cli
 }
 
 func Test_DefaultRoles(t *testing.T) {
-	user := "user1"
+	user := testUser
 	grant := func(c Client) error {
 		_, err := c.GrantRole(context.Background(), GrantRole{RoleName: "new", GranteeUserName: &user}, nil)
 		return err
@@ -114,6 +117,13 @@ func Test_DefaultRoles(t *testing.T) {
 			ch:           &fakeClickhouse{defaults: []string{"a", "b"}},
 			run:          grant,
 			wantDefaults: []string{"a", "b", "new"},
+			wantAlters:   1,
+		},
+		{
+			name:         "grant keeps role names with special characters",
+			ch:           &fakeClickhouse{defaults: []string{"a,b", "it's"}},
+			run:          grant,
+			wantDefaults: []string{"a,b", "it's", "new"},
 			wantAlters:   1,
 		},
 		{
@@ -173,7 +183,7 @@ func Test_DefaultRoles(t *testing.T) {
 
 func Test_DefaultRoles_concurrentGrants(t *testing.T) {
 	const n = 10
-	user := "user1"
+	user := testUser
 	ch := &fakeClickhouse{defaults: []string{"existing"}}
 	c, err := NewClient(ch)
 	if err != nil {

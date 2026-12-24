@@ -164,6 +164,9 @@ func (i *impl) UpdateRole(ctx context.Context, role Role, clusterName *string) (
 	if err != nil {
 		return nil, errors.WithMessage(err, "Unable to get existing role")
 	}
+	if existing == nil {
+		return nil, errors.Errorf("role with id %q was not found", role.ID)
+	}
 
 	sql, err := querybuilder.
 		NewAlterRole(existing.Name).

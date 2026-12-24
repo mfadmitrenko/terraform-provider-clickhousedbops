@@ -75,7 +75,15 @@ func (i *impl) CreateUser(ctx context.Context, user User, clusterName *string) (
 		return nil, errors.WithMessage(err, "error running query")
 	}
 
-	return i.GetUserByName(ctx, user.Name, clusterName)
+	created, err := i.GetUserByName(ctx, user.Name, clusterName)
+	if err != nil {
+		return nil, err
+	}
+	if created == nil {
+		return nil, errors.Errorf("user %q was created but was not found in system.users", user.Name)
+	}
+
+	return created, nil
 }
 
 func (i *impl) GetUserByName(ctx context.Context, name string, clusterName *string) (*User, error) {

@@ -5,6 +5,7 @@ import (
 	_ "embed"
 	"log"
 	"strings"
+	"sync"
 )
 
 //go:generate curl -so grants.tsv https://raw.githubusercontent.com/ClickHouse/ClickHouse/master/tests/queries/0_stateless/01271_show_privileges.reference
@@ -14,7 +15,8 @@ var grants string
 // parseGrants reads the grants.tsv file and turns it into a data structure to get information about all available permissions users can grant.
 // The .tsv file comes from clickhouse core code and should be updated every time there is a change in permissions upstream.
 // information returned by this function is used for validation of user inputs.
-func parseGrants() availableGrants {
+// The file is embedded, so it is parsed only once. The returned maps are shared and must not be modified.
+var parseGrants = sync.OnceValue(func() availableGrants {
 	aliases := make(map[string]string)
 	groups := make(map[string][]string)
 	scopes := make(map[string]string)
@@ -57,4 +59,4 @@ func parseGrants() availableGrants {
 	}
 
 	return ret
-}
+})

@@ -2,9 +2,8 @@ package dbops
 
 import (
 	"context"
-	"fmt"
+	"encoding/json"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/hashicorp/terraform-plugin-log/tflog"
@@ -69,7 +68,15 @@ func (i *impl) GrantRole(ctx context.Context, grantRole GrantRole, clusterName *
 		}
 	}
 
-	return i.GetGrantRole(ctx, grantRole.RoleName, grantRole.GranteeUserName, grantRole.GranteeRoleName, clusterName)
+	created, err := i.GetGrantRole(ctx, grantRole.RoleName, grantRole.GranteeUserName, grantRole.GranteeRoleName, clusterName)
+	if err != nil {
+		return nil, err
+	}
+	if created == nil {
+		return nil, errors.Errorf("role %q was granted to %q but the grant was not found in system.role_grants", grantRole.RoleName, to)
+	}
+
+	return created, nil
 }
 
 func (i *impl) GetGrantRole(ctx context.Context, grantedRoleName string, granteeUserName *string, granteeRoleName *string, clusterName *string) (*GrantRole, error) {
@@ -209,7 +216,10 @@ func (i *impl) activateDefaultRole(ctx context.Context, userName string, roleNam
 	newRoles := append(current.roles, roleName)
 
 	// Build ALTER USER DEFAULT ROLE query
-	sql := buildAlterUserDefaultRoleSQL(userName, newRoles, clusterName)
+	sql, err := querybuilder.NewAlterUser(userName).WithCluster(clusterName).SetDefaultRoles(newRoles).Build()
+	if err != nil {
+		return errors.WithMessage(err, "error building query")
+	}
 
 	// Execute the query
 	if err := i.clickhouseClient.Exec(ctx, sql); err != nil {
@@ -238,7 +248,10 @@ func (i *impl) deactivateDefaultRole(ctx context.Context, userName string, roleN
 	newRoles := slices.DeleteFunc(current.roles, func(role string) bool { return role == roleName })
 
 	// Build ALTER USER DEFAULT ROLE query with updated list
-	sql := buildAlterUserDefaultRoleSQL(userName, newRoles, clusterName)
+	sql, err := querybuilder.NewAlterUser(userName).WithCluster(clusterName).SetDefaultRoles(newRoles).Build()
+	if err != nil {
+		return errors.WithMessage(err, "error building query")
+	}
 
 	// Execute the query
 	if err := i.clickhouseClient.Exec(ctx, sql); err != nil {
@@ -252,12 +265,12 @@ func (i *impl) deactivateDefaultRole(ctx context.Context, userName string, roleN
 
 // getDefaultRoles retrieves current default roles for a user from system.users
 func (i *impl) getDefaultRoles(ctx context.Context, userName string, clusterName *string) (*defaultRoles, error) {
-	// Use toString() to convert Array(String) to string representation
+	// Arrays are not supported by the clickhouse clients, so read the list as a JSON string.
 	sql, err := querybuilder.
 		NewSelect(
 			[]querybuilder.Field{
 				querybuilder.NewField("default_roles_all"),
-				querybuilder.NewField("default_roles_list").ToString(),
+				querybuilder.NewField("default_roles_list").ToJSONString(),
 			},
 			"system.users",
 		).
@@ -283,37 +296,16 @@ func (i *impl) getDefaultRoles(ctx context.Context, userName string, clusterName
 			return nil
 		}
 
-		// default_roles_list is an Array(String) in ClickHouse, converted to string via toString()
-		// toString() always returns a string, even for empty arrays (returns "[]")
-		rolesValue, err := data.GetString("default_roles_list")
+		rolesJSON, err := data.GetString("default_roles_list")
 		if err != nil {
-			// Try nullable string as fallback
-			rolesValuePtr, err2 := data.GetNullableString("default_roles_list")
-			if err2 != nil {
-				return errors.WithMessage(err, "error scanning default_roles_list field")
-			}
-			if rolesValuePtr == nil || *rolesValuePtr == "" {
-				return nil // No default roles
-			}
-			rolesValue = *rolesValuePtr
+			return errors.WithMessage(err, "error scanning default_roles_list field")
 		}
-
-		if rolesValue == "" || rolesValue == "[]" {
-			return nil // No default roles
+		var roles []string
+		if err := json.Unmarshal([]byte(rolesJSON), &roles); err != nil {
+			return errors.WithMessage(err, "error parsing default_roles_list field")
 		}
-
-		// Parse the array string format from ClickHouse toString()
-		// ClickHouse toString() returns arrays as ['role1','role2'] or [] for empty
-		rolesStr := strings.Trim(rolesValue, "[]")
-		if rolesStr == "" {
-			return nil
-		}
-
-		// Split by comma and clean up quotes
-		parts := strings.Split(rolesStr, ",")
-		for _, part := range parts {
-			role := strings.Trim(strings.TrimSpace(part), "'\"")
-			if role != "" && !slices.Contains(result.roles, role) {
+		for _, role := range roles {
+			if !slices.Contains(result.roles, role) {
 				result.roles = append(result.roles, role)
 			}
 		}
@@ -329,32 +321,4 @@ func (i *impl) getDefaultRoles(ctx context.Context, userName string, clusterName
 	}
 
 	return &result, nil
-}
-
-// buildAlterUserDefaultRoleSQL builds ALTER USER ... DEFAULT ROLE SQL query
-func buildAlterUserDefaultRoleSQL(userName string, roles []string, clusterName *string) string {
-	var roleClause string
-	if len(roles) == 0 {
-		// If no roles, use NONE to remove all default roles
-		roleClause = "NONE"
-	} else {
-		// Quote role names
-		quotedRoles := make([]string, 0, len(roles))
-		for _, role := range roles {
-			quotedRoles = append(quotedRoles, fmt.Sprintf("`%s`", role))
-		}
-		roleClause = strings.Join(quotedRoles, ", ")
-	}
-
-	sql := fmt.Sprintf(
-		"ALTER USER `%s` DEFAULT ROLE %s",
-		userName,
-		roleClause,
-	)
-
-	if clusterName != nil {
-		sql += fmt.Sprintf(" ON CLUSTER %s", *clusterName)
-	}
-
-	return sql + ";"
 }

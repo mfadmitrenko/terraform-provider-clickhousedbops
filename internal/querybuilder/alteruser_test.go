@@ -109,3 +109,39 @@ func Test_alterUserQueryBuilder_Build(t *testing.T) {
 		})
 	}
 }
+
+func Test_alterUserQueryBuilder_SetDefaultRoles(t *testing.T) {
+	tests := []struct {
+		name        string
+		roles       []string
+		clusterName *string
+		want        string
+	}{
+		{
+			name:  "Escapes role names",
+			roles: []string{"role1", "ro`le2"},
+			want:  "ALTER USER `foo` DEFAULT ROLE `role1`, `ro\\`le2`;",
+		},
+		{
+			name:        "On cluster",
+			roles:       []string{"role1"},
+			clusterName: strPtr("my-cluster"),
+			want:        "ALTER USER `foo` ON CLUSTER 'my-cluster' DEFAULT ROLE `role1`;",
+		},
+		{
+			name: "No roles",
+			want: "ALTER USER `foo` DEFAULT ROLE NONE;",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := NewAlterUser("foo").WithCluster(tt.clusterName).SetDefaultRoles(tt.roles).Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Errorf("Build() got = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}

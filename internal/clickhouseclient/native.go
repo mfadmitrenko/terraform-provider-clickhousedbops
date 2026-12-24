@@ -86,6 +86,10 @@ func (i *nativeClient) Select(ctx context.Context, qry string, callback func(Row
 	if err != nil {
 		return errors.WithMessage(err, "error executing query")
 	}
+	defer func() {
+		// Release the connection also when returning early. Errors are reported by rows.Err() below.
+		_ = rows.Close()
+	}()
 
 	// Prepare a slice of variable pointers dynamically typed based on the query result's column types.
 	columnTypes := rows.ColumnTypes()
@@ -126,6 +130,11 @@ func (i *nativeClient) Select(ctx context.Context, qry string, callback func(Row
 		if err != nil {
 			return errors.WithMessage(err, "error populating Row from query result")
 		}
+	}
+
+	// rows.Next() returns false on errors too: without this check a failed query looks like an empty result.
+	if err := rows.Err(); err != nil {
+		return errors.WithMessage(err, "error reading query result")
 	}
 
 	return nil

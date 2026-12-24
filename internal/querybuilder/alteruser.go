@@ -15,6 +15,8 @@ type AlterUserQueryBuilder interface {
 	WithCluster(clusterName *string) AlterUserQueryBuilder
 	IfExists() AlterUserQueryBuilder
 	SetSettingsProfile(profileName *string) AlterUserQueryBuilder
+	// SetDefaultRoles replaces the whole list of default roles. An empty list means no default roles.
+	SetDefaultRoles(roleNames []string) AlterUserQueryBuilder
 }
 
 type alterUserQueryBuilder struct {
@@ -24,6 +26,8 @@ type alterUserQueryBuilder struct {
 	newName            *string
 	clusterName        *string
 	setSettingsProfile *string
+	setDefaultRoles    bool
+	defaultRoles       []string
 	ifExists           bool
 }
 
@@ -40,6 +44,12 @@ func (q *alterUserQueryBuilder) IfExists() AlterUserQueryBuilder {
 
 func (q *alterUserQueryBuilder) SetSettingsProfile(profileName *string) AlterUserQueryBuilder {
 	q.setSettingsProfile = profileName
+	return q
+}
+
+func (q *alterUserQueryBuilder) SetDefaultRoles(roleNames []string) AlterUserQueryBuilder {
+	q.setDefaultRoles = true
+	q.defaultRoles = roleNames
 	return q
 }
 
@@ -100,6 +110,15 @@ func (q *alterUserQueryBuilder) Build() (string, error) {
 			anyChanges = true
 			tokens = append(tokens, "ADD", "PROFILES", quote(*q.newSettingsProfile))
 		}
+	}
+
+	if q.setDefaultRoles {
+		anyChanges = true
+		roles := "NONE"
+		if len(q.defaultRoles) > 0 {
+			roles = strings.Join(backtickAll(q.defaultRoles), ", ")
+		}
+		tokens = append(tokens, "DEFAULT", "ROLE", roles)
 	}
 
 	if !anyChanges {
