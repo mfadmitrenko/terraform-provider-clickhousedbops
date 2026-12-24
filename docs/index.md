@@ -16,7 +16,7 @@ description: |-
 terraform {
   required_providers {
     clickhousedbops = {
-      version = "1.2.5"
+      version = "1.2.6"
       source  = "mfadmitrenko/clickhousedbops"
     }
   }
