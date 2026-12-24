@@ -3,8 +3,11 @@ package dbops
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
+	"sync"
 
+	"github.com/hashicorp/terraform-plugin-log/tflog"
 	"github.com/pingcap/errors"
 
 	"github.com/ClickHouse/terraform-provider-clickhousedbops/internal/clickhouseclient"
@@ -18,6 +21,15 @@ type GrantRole struct {
 	AdminOption     bool    `json:"with_admin_option"`
 }
 
+// defaultRoles mirrors the default role settings of a user as stored in system.users.
+type defaultRoles struct {
+	// all is true when the user has DEFAULT ROLE ALL (or ALL EXCEPT ...). In that case ClickHouse leaves
+	// default_roles_list empty and every granted role is active, including the ones granted later on.
+	all bool
+	// roles is the explicit list of default roles. Only meaningful when all is false.
+	roles []string
+}
+
 func (i *impl) GrantRole(ctx context.Context, grantRole GrantRole, clusterName *string) (*GrantRole, error) {
 	var to string
 	{
@@ -28,6 +40,10 @@ func (i *impl) GrantRole(ctx context.Context, grantRole GrantRole, clusterName *
 		} else {
 			return nil, errors.New("either GranteeUserName or GranteeRoleName must be set")
 		}
+	}
+
+	if grantRole.GranteeUserName != nil {
+		defer i.lockUserRoles(*grantRole.GranteeUserName)()
 	}
 
 	sql, err := querybuilder.GrantRole(grantRole.RoleName, to).WithCluster(clusterName).WithAdminOption(grantRole.AdminOption).Build()
@@ -44,7 +60,13 @@ func (i *impl) GrantRole(ctx context.Context, grantRole GrantRole, clusterName *
 	if grantRole.GranteeUserName != nil {
 		// Try to activate as default role, but don't fail if it doesn't work
 		// The role is still granted successfully even if activation fails
-		_ = i.activateDefaultRole(ctx, *grantRole.GranteeUserName, grantRole.RoleName, clusterName)
+		if err := i.activateDefaultRole(ctx, *grantRole.GranteeUserName, grantRole.RoleName, clusterName); err != nil {
+			tflog.Warn(ctx, "Role was granted but could not be activated as default role", map[string]interface{}{
+				"user":  *grantRole.GranteeUserName,
+				"role":  grantRole.RoleName,
+				"error": err.Error(),
+			})
+		}
 	}
 
 	return i.GetGrantRole(ctx, grantRole.RoleName, grantRole.GranteeUserName, grantRole.GranteeRoleName, clusterName)
@@ -127,6 +149,11 @@ func (i *impl) RevokeGrantRole(ctx context.Context, grantedRoleName string, gran
 			return errors.New("either GranteeUserName or GranteeRoleName must be set")
 		}
 	}
+
+	if granteeUserName != nil {
+		defer i.lockUserRoles(*granteeUserName)()
+	}
+
 	sql, err := querybuilder.RevokeRole(grantedRoleName, grantee).WithCluster(clusterName).Build()
 	if err != nil {
 		return errors.WithMessage(err, "error building query")
@@ -141,35 +168,48 @@ func (i *impl) RevokeGrantRole(ctx context.Context, grantedRoleName string, gran
 	if granteeUserName != nil {
 		// Try to deactivate from default role, but don't fail if it doesn't work
 		// The role is still revoked successfully even if deactivation fails
-		_ = i.deactivateDefaultRole(ctx, *granteeUserName, grantedRoleName, clusterName)
+		if err := i.deactivateDefaultRole(ctx, *granteeUserName, grantedRoleName, clusterName); err != nil {
+			tflog.Warn(ctx, "Role was revoked but could not be removed from default roles", map[string]interface{}{
+				"user":  *granteeUserName,
+				"role":  grantedRoleName,
+				"error": err.Error(),
+			})
+		}
 	}
 
 	return nil
 }
 
-// activateDefaultRole adds the role to user's default roles using ALTER USER DEFAULT ROLE
+// lockUserRoles serializes role changes for a single user and returns the function releasing the lock.
+// ALTER USER ... DEFAULT ROLE replaces the whole list, so it is a read-modify-write operation: terraform creates
+// grants in parallel, and without the lock two grants to the same user would overwrite each other's default roles.
+func (i *impl) lockUserRoles(userName string) func() {
+	value, _ := i.userRolesLocks.LoadOrStore(userName, &sync.Mutex{})
+	mu := value.(*sync.Mutex)
+	mu.Lock()
+	return mu.Unlock
+}
+
+// activateDefaultRole adds the role to user's default roles using ALTER USER DEFAULT ROLE.
+// It does nothing for users having DEFAULT ROLE ALL: the new role is already active for them, and setting an
+// explicit list would deactivate all of their other roles.
 func (i *impl) activateDefaultRole(ctx context.Context, userName string, roleName string, clusterName *string) error {
 	// Get current default roles
-	currentRoles, err := i.getDefaultRoles(ctx, userName, clusterName)
+	current, err := i.getDefaultRoles(ctx, userName, clusterName)
 	if err != nil {
-		// If we can't get default roles (e.g., user doesn't exist yet), skip activation
-		// The role is still granted, just not activated as default
+		// Without knowing the current default roles we can't safely change them.
+		return errors.WithMessage(err, "error getting current default roles")
+	}
+
+	if current.all || slices.Contains(current.roles, roleName) {
 		return nil
 	}
 
-	// Check if role is already in default roles
-	for _, role := range currentRoles {
-		if role == roleName {
-			// Role is already a default role, nothing to do
-			return nil
-		}
-	}
-
 	// Add the new role to the list
-	currentRoles = append(currentRoles, roleName)
+	newRoles := append(current.roles, roleName)
 
 	// Build ALTER USER DEFAULT ROLE query
-	sql := buildAlterUserDefaultRoleSQL(userName, currentRoles, clusterName)
+	sql := buildAlterUserDefaultRoleSQL(userName, newRoles, clusterName)
 
 	// Execute the query
 	if err := i.clickhouseClient.Exec(ctx, sql); err != nil {
@@ -184,29 +224,18 @@ func (i *impl) activateDefaultRole(ctx context.Context, userName string, roleNam
 // deactivateDefaultRole removes the role from user's default roles using ALTER USER DEFAULT ROLE
 func (i *impl) deactivateDefaultRole(ctx context.Context, userName string, roleName string, clusterName *string) error {
 	// Get current default roles
-	currentRoles, err := i.getDefaultRoles(ctx, userName, clusterName)
+	current, err := i.getDefaultRoles(ctx, userName, clusterName)
 	if err != nil {
-		// If we can't get default roles, skip deactivation
-		// The role is still revoked, just not deactivated from default
+		// Without knowing the current default roles we can't safely change them.
+		return errors.WithMessage(err, "error getting current default roles")
+	}
+
+	// If role is not explicitly listed in default roles, nothing to do
+	if current.all || !slices.Contains(current.roles, roleName) {
 		return nil
 	}
 
-	// Check if role is in default roles
-	found := false
-	newRoles := make([]string, 0, len(currentRoles))
-	for _, role := range currentRoles {
-		if role == roleName {
-			found = true
-			// Skip this role - remove it from the list
-			continue
-		}
-		newRoles = append(newRoles, role)
-	}
-
-	// If role was not in default roles, nothing to do
-	if !found {
-		return nil
-	}
+	newRoles := slices.DeleteFunc(current.roles, func(role string) bool { return role == roleName })
 
 	// Build ALTER USER DEFAULT ROLE query with updated list
 	sql := buildAlterUserDefaultRoleSQL(userName, newRoles, clusterName)
@@ -222,11 +251,14 @@ func (i *impl) deactivateDefaultRole(ctx context.Context, userName string, roleN
 }
 
 // getDefaultRoles retrieves current default roles for a user from system.users
-func (i *impl) getDefaultRoles(ctx context.Context, userName string, clusterName *string) ([]string, error) {
+func (i *impl) getDefaultRoles(ctx context.Context, userName string, clusterName *string) (*defaultRoles, error) {
 	// Use toString() to convert Array(String) to string representation
 	sql, err := querybuilder.
 		NewSelect(
-			[]querybuilder.Field{querybuilder.NewField("default_roles_list").ToString()},
+			[]querybuilder.Field{
+				querybuilder.NewField("default_roles_all"),
+				querybuilder.NewField("default_roles_list").ToString(),
+			},
 			"system.users",
 		).
 		WithCluster(clusterName).
@@ -236,10 +268,21 @@ func (i *impl) getDefaultRoles(ctx context.Context, userName string, clusterName
 		return nil, errors.WithMessage(err, "error building SELECT query")
 	}
 
-	var roles []string
+	// With a cluster name there is one row per shard.
+	result := defaultRoles{}
 	found := false
 	err = i.clickhouseClient.Select(ctx, sql, func(data clickhouseclient.Row) error {
 		found = true
+
+		all, err := data.GetBool("default_roles_all")
+		if err != nil {
+			return errors.WithMessage(err, "error scanning default_roles_all field")
+		}
+		if all {
+			result.all = true
+			return nil
+		}
+
 		// default_roles_list is an Array(String) in ClickHouse, converted to string via toString()
 		// toString() always returns a string, even for empty arrays (returns "[]")
 		rolesValue, err := data.GetString("default_roles_list")
@@ -270,8 +313,8 @@ func (i *impl) getDefaultRoles(ctx context.Context, userName string, clusterName
 		parts := strings.Split(rolesStr, ",")
 		for _, part := range parts {
 			role := strings.Trim(strings.TrimSpace(part), "'\"")
-			if role != "" {
-				roles = append(roles, role)
+			if role != "" && !slices.Contains(result.roles, role) {
+				result.roles = append(result.roles, role)
 			}
 		}
 		return nil
@@ -281,11 +324,11 @@ func (i *impl) getDefaultRoles(ctx context.Context, userName string, clusterName
 	}
 
 	if !found {
-		// User not found, return empty roles list
-		return []string{}, nil
+		// Don't report "no default roles" here, or the caller would overwrite the real ones.
+		return nil, errors.Errorf("user %q was not found in system.users", userName)
 	}
 
-	return roles, nil
+	return &result, nil
 }
 
 // buildAlterUserDefaultRoleSQL builds ALTER USER ... DEFAULT ROLE SQL query
