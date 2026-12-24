@@ -5,9 +5,9 @@ subcategory: ""
 description: |-
   You can use the clickhousedbops_user resource to create a user in a ClickHouse instance.
   Known limitations:
-  Changing the password_sha256_hash_wo field alone does not have any effect. In order to change the password of a user, you also need to bump password_sha256_hash_wo_version field.Changing the user's password as described above will cause the database user to be deleted and recreated.When importing an existing user, the clickhousedbops_user resource will be lacking the password_sha256_hash_wo_version and thus the subsequent apply will need to recreate the database User in order to set a password.
+  Changing the password_sha256_hash_wo field alone does not have any effect. In order to change the password of a user, you also need to bump password_sha256_hash_wo_version field.Changing the user's password as described above will cause the database user to be deleted and recreated.When importing an existing user, the clickhousedbops_user resource will be lacking the password_sha256_hash_wo_version and thus the subsequent apply will need to recreate the database User in order to set a password.If a user with the same name already exists, it is adopted: its authentication method, default role and settings profile are updated to match the configuration, and a warning is shown.
   Optional arguments:
-  default_role (String) Default role to assign at creation time.settings_profile (String) Settings profile to assign at creation time.
+  default_role (String) Role to grant to the user and activate as default role. Changing it revokes the previous one.settings_profile (String) Settings profile to assign to the user.
 ---
 
 # clickhousedbops_user (Resource)
@@ -19,11 +19,12 @@ Known limitations:
 - Changing the `password_sha256_hash_wo` field alone does not have any effect. In order to change the password of a user, you also need to bump `password_sha256_hash_wo_version` field.
 - Changing the user's password as described above will cause the database user to be deleted and recreated.
 - When importing an existing user, the `clickhousedbops_user` resource will be lacking the `password_sha256_hash_wo_version` and thus the subsequent apply will need to recreate the database User in order to set a password.
+- If a user with the same name already exists, it is adopted: its authentication method, default role and settings profile are updated to match the configuration, and a warning is shown.
 
 Optional arguments:
 
-- `default_role` (String) Default role to assign at creation time.
-- `settings_profile` (String) Settings profile to assign at creation time.
+- `default_role` (String) Role to grant to the user and activate as default role. Changing it revokes the previous one.
+- `settings_profile` (String) Settings profile to assign to the user.
 
 ## Example Usage
 
@@ -54,10 +55,10 @@ resource "clickhousedbops_user" "john" {
 - `cluster_name` (String) Name of the cluster to create the resource into. If omitted, resource will be created on the replica hit by the query.
 This field must be left null when using a ClickHouse Cloud cluster.
 When using a self hosted ClickHouse instance, this field should only be set when there is more than one replica and you are not using 'replicated' storage for user_directory.
-- `default_role` (String) Default role to assign at creation time.
+- `default_role` (String) Role to grant to the user and activate as default role. Changing it revokes the previous one.
 - `password_sha256_hash_wo` (String, [Write-only](https://developer.hashicorp.com/terraform/language/resources/ephemeral#write-only-arguments)) SHA256 hash of the password to be set for the user (write-only, mutually exclusive with ssl_certificate_cn).
 - `password_sha256_hash_wo_version` (Number) Version of the password_sha256_hash_wo field. Bump this value to require a force update of the password on the user.
-- `settings_profile` (String) Settings profile to assign at creation time.
+- `settings_profile` (String) Settings profile to assign to the user.
 - `ssl_certificate_cn` (String) CN of the SSL certificate to be used for the user (mutually exclusive with password_sha256_hash_wo).
 
 ### Read-Only

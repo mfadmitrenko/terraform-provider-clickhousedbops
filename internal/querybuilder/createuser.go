@@ -23,6 +23,14 @@ const (
 	IdentificationSHA256Hash Identification = "sha256_hash"
 )
 
+func identifiedWith(with Identification, by string) string {
+	return fmt.Sprintf("IDENTIFIED WITH %s BY %s", with, quote(by))
+}
+
+func identifiedWithSSLCertCN(cn string) string {
+	return fmt.Sprintf("IDENTIFIED WITH ssl_certificate CN %s", quote(cn))
+}
+
 type createUserQueryBuilder struct {
 	resourceName    string
 	identified      string
@@ -38,12 +46,12 @@ func NewCreateUser(resourceName string) CreateUserQueryBuilder {
 }
 
 func (q *createUserQueryBuilder) Identified(with Identification, by string) CreateUserQueryBuilder {
-	q.identified = fmt.Sprintf("IDENTIFIED WITH %s BY %s", with, quote(by))
+	q.identified = identifiedWith(with, by)
 	return q
 }
 
 func (q *createUserQueryBuilder) IdentifiedWithSSLCertCN(cn string) CreateUserQueryBuilder {
-	q.identified = fmt.Sprintf("IDENTIFIED WITH ssl_certificate CN %s", quote(cn))
+	q.identified = identifiedWithSSLCertCN(cn)
 	return q
 }
 

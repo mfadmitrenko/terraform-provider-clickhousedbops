@@ -105,6 +105,7 @@ func Test_DefaultRoles(t *testing.T) {
 		wantAll      bool
 		wantDefaults []string
 		wantAlters   int
+		wantErr      bool
 	}{
 		{
 			name:    "grant keeps DEFAULT ROLE ALL",
@@ -140,9 +141,10 @@ func Test_DefaultRoles(t *testing.T) {
 			wantDefaults: []string{"a", "new"},
 		},
 		{
-			name: "grant does not touch default roles when they can't be read",
-			ch:   &fakeClickhouse{noUser: true},
-			run:  grant,
+			name:    "grant fails without touching default roles when they can't be read",
+			ch:      &fakeClickhouse{noUser: true},
+			run:     grant,
+			wantErr: true,
 		},
 		{
 			name:    "revoke keeps DEFAULT ROLE ALL",
@@ -165,8 +167,8 @@ func Test_DefaultRoles(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := tt.run(c); err != nil {
-				t.Fatal(err)
+			if err := tt.run(c); (err != nil) != tt.wantErr {
+				t.Fatalf("error = %v, wantErr %v", err, tt.wantErr)
 			}
 			if tt.ch.all != tt.wantAll {
 				t.Errorf("all = %v, want %v", tt.ch.all, tt.wantAll)

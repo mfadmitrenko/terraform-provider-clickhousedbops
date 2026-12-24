@@ -15,6 +15,9 @@ type AlterUserQueryBuilder interface {
 	WithCluster(clusterName *string) AlterUserQueryBuilder
 	IfExists() AlterUserQueryBuilder
 	SetSettingsProfile(profileName *string) AlterUserQueryBuilder
+	// Identified and IdentifiedWithSSLCertCN replace the authentication method of the user.
+	Identified(with Identification, by string) AlterUserQueryBuilder
+	IdentifiedWithSSLCertCN(cn string) AlterUserQueryBuilder
 	// SetDefaultRoles replaces the whole list of default roles. An empty list means no default roles.
 	SetDefaultRoles(roleNames []string) AlterUserQueryBuilder
 }
@@ -26,6 +29,7 @@ type alterUserQueryBuilder struct {
 	newName            *string
 	clusterName        *string
 	setSettingsProfile *string
+	identified         string
 	setDefaultRoles    bool
 	defaultRoles       []string
 	ifExists           bool
@@ -44,6 +48,16 @@ func (q *alterUserQueryBuilder) IfExists() AlterUserQueryBuilder {
 
 func (q *alterUserQueryBuilder) SetSettingsProfile(profileName *string) AlterUserQueryBuilder {
 	q.setSettingsProfile = profileName
+	return q
+}
+
+func (q *alterUserQueryBuilder) Identified(with Identification, by string) AlterUserQueryBuilder {
+	q.identified = identifiedWith(with, by)
+	return q
+}
+
+func (q *alterUserQueryBuilder) IdentifiedWithSSLCertCN(cn string) AlterUserQueryBuilder {
+	q.identified = identifiedWithSSLCertCN(cn)
 	return q
 }
 
@@ -96,6 +110,11 @@ func (q *alterUserQueryBuilder) Build() (string, error) {
 	// ON CLUSTER must come right after the object name
 	if q.clusterName != nil {
 		tokens = append(tokens, "ON", "CLUSTER", quote(*q.clusterName))
+	}
+
+	if q.identified != "" {
+		anyChanges = true
+		tokens = append(tokens, q.identified)
 	}
 
 	if q.setSettingsProfile != nil {

@@ -96,14 +96,14 @@ func (r *Resource) Schema(_ context.Context, _ resource.SchemaRequest, resp *res
 			},
 			"default_role": schema.StringAttribute{
 				Optional:    true,
-				Description: "Default role to assign at creation time.",
+				Description: "Role to grant to the user and activate as default role. Changing it revokes the previous one.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
 			},
 			"settings_profile": schema.StringAttribute{
 				Optional:    true,
-				Description: "Settings profile to assign at creation time.",
+				Description: "Settings profile to assign to the user.",
 				PlanModifiers: []planmodifier.String{
 					stringplanmodifier.UseStateForUnknown(),
 				},
@@ -139,6 +139,17 @@ func (r *Resource) ModifyPlan(ctx context.Context, req resource.ModifyPlanReques
 			"Invalid Authentication Configuration",
 			"Exactly one of 'ssl_certificate_cn' or 'password_sha256_hash_wo' must be specified.",
 		)
+		return
+	}
+
+	// The ID is the user name, so it changes when the user is renamed.
+	var name types.String
+	if diags := req.Plan.GetAttribute(ctx, path.Root("name"), &name); diags.HasError() {
+		resp.Diagnostics.Append(diags...)
+		return
+	}
+	if diags := resp.Plan.SetAttribute(ctx, path.Root("id"), name); diags.HasError() {
+		resp.Diagnostics.Append(diags...)
 		return
 	}
 
@@ -209,6 +220,13 @@ func (r *Resource) Create(ctx context.Context, req resource.CreateRequest, resp 
 	if err != nil {
 		resp.Diagnostics.AddError("Error Creating ClickHouse User", fmt.Sprintf("%+v\n", err))
 		return
+	}
+
+	if createdUser.AlreadyExisted {
+		resp.Diagnostics.AddWarning(
+			"ClickHouse User already existed",
+			fmt.Sprintf("User %q already existed and is now managed by terraform. Its authentication method, default role and settings profile were updated to match the configuration. Destroying this resource will drop the user.", createdUser.Name),
+		)
 	}
 
 	state := User{
@@ -282,7 +300,7 @@ func (r *Resource) Read(ctx context.Context, req resource.ReadRequest, resp *res
 }
 
 func (r *Resource) Update(ctx context.Context, req resource.UpdateRequest, resp *resource.UpdateResponse) {
-	var plan, state User
+	var plan, state, config User
 	if diags := req.State.Get(ctx, &state); diags.HasError() {
 		resp.Diagnostics.Append(diags...)
 		return
@@ -292,11 +310,29 @@ func (r *Resource) Update(ctx context.Context, req resource.UpdateRequest, resp 
 		return
 	}
 
+	if diags := req.Config.Get(ctx, &config); diags.HasError() {
+		resp.Diagnostics.Append(diags...)
+		return
+	}
+
+	// Done before the user is possibly renamed, so that a failure leaves the state valid.
+	if err := r.updateDefaultRole(ctx, state, plan); err != nil {
+		resp.Diagnostics.AddError("Error Updating ClickHouse User default role", fmt.Sprintf("%+v\n", err))
+		return
+	}
+
 	u := dbops.User{
-		ID:               state.ID.ValueString(),
-		Name:             plan.Name.ValueString(),
-		SSLCertificateCN: plan.SSLCertificateCN.ValueString(),
-		// DefaultRole changes are not handled via ALTER; keep as is for now.
+		ID:   state.ID.ValueString(),
+		Name: plan.Name.ValueString(),
+	}
+
+	if !plan.SSLCertificateCN.Equal(state.SSLCertificateCN) {
+		if plan.SSLCertificateCN.IsNull() {
+			// Switching from certificate to password.
+			u.PasswordSha256Hash = config.PasswordSha256Hash.ValueString()
+		} else {
+			u.SSLCertificateCN = plan.SSLCertificateCN.ValueString()
+		}
 	}
 
 	if !plan.SettingsProfile.IsNull() && !plan.SettingsProfile.IsUnknown() {
@@ -314,15 +350,41 @@ func (r *Resource) Update(ctx context.Context, req resource.UpdateRequest, resp 
 	// keep DefaultRole from plan in state
 	state.DefaultRole = plan.DefaultRole
 	state.SettingsProfile = plan.SettingsProfile
-	if updated.SSLCertificateCN != "" {
-		state.SSLCertificateCN = types.StringValue(updated.SSLCertificateCN)
-	} else if !plan.SSLCertificateCN.IsNull() && !plan.SSLCertificateCN.IsUnknown() {
-		state.SSLCertificateCN = plan.SSLCertificateCN
-	}
+	state.SSLCertificateCN = plan.SSLCertificateCN
 
 	if diags := resp.State.Set(ctx, &state); diags.HasError() {
 		resp.Diagnostics.Append(diags...)
 	}
+}
+
+// updateDefaultRole grants the new default role before revoking the old one.
+func (r *Resource) updateDefaultRole(ctx context.Context, state User, plan User) error {
+	if plan.DefaultRole.Equal(state.DefaultRole) {
+		return nil
+	}
+
+	userName := state.ID.ValueString()
+	clusterName := plan.ClusterName.ValueStringPointer()
+
+	if role := plan.DefaultRole.ValueString(); role != "" {
+		_, err := r.client.GrantRole(ctx, dbops.GrantRole{RoleName: role, GranteeUserName: &userName}, clusterName)
+		if err != nil {
+			return err
+		}
+	}
+
+	if role := state.DefaultRole.ValueString(); role != "" {
+		// The role might have been revoked or dropped in the meantime.
+		grant, err := r.client.GetGrantRole(ctx, role, &userName, nil, clusterName)
+		if err != nil {
+			return err
+		}
+		if grant != nil {
+			return r.client.RevokeGrantRole(ctx, role, &userName, nil, clusterName)
+		}
+	}
+
+	return nil
 }
 
 func (r *Resource) Delete(ctx context.Context, req resource.DeleteRequest, resp *resource.DeleteResponse) {

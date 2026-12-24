@@ -57,14 +57,10 @@ func (i *impl) GrantRole(ctx context.Context, grantRole GrantRole, clusterName *
 
 	// Activate role as DEFAULT ROLE if grantee is a user (not a role)
 	if grantRole.GranteeUserName != nil {
-		// Try to activate as default role, but don't fail if it doesn't work
-		// The role is still granted successfully even if activation fails
+		// A granted role that is not active is useless to the user, so fail instead of hiding the problem.
+		// GRANT is idempotent: applying again retries the activation.
 		if err := i.activateDefaultRole(ctx, *grantRole.GranteeUserName, grantRole.RoleName, clusterName); err != nil {
-			tflog.Warn(ctx, "Role was granted but could not be activated as default role", map[string]interface{}{
-				"user":  *grantRole.GranteeUserName,
-				"role":  grantRole.RoleName,
-				"error": err.Error(),
-			})
+			return nil, errors.WithMessage(err, "role was granted but could not be activated as default role")
 		}
 	}
 
@@ -173,8 +169,7 @@ func (i *impl) RevokeGrantRole(ctx context.Context, grantedRoleName string, gran
 
 	// Deactivate role from DEFAULT ROLE if grantee is a user (not a role)
 	if granteeUserName != nil {
-		// Try to deactivate from default role, but don't fail if it doesn't work
-		// The role is still revoked successfully even if deactivation fails
+		// ClickHouse already drops revoked roles from the default ones, so a failure here is not worth an error.
 		if err := i.deactivateDefaultRole(ctx, *granteeUserName, grantedRoleName, clusterName); err != nil {
 			tflog.Warn(ctx, "Role was revoked but could not be removed from default roles", map[string]interface{}{
 				"user":  *granteeUserName,
@@ -223,8 +218,6 @@ func (i *impl) activateDefaultRole(ctx context.Context, userName string, roleNam
 
 	// Execute the query
 	if err := i.clickhouseClient.Exec(ctx, sql); err != nil {
-		// If ALTER USER fails, return error but don't fail the entire grant operation
-		// The role is still granted, just not activated as default
 		return errors.WithMessage(err, "error executing ALTER USER DEFAULT ROLE")
 	}
 
