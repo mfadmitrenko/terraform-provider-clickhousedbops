@@ -109,7 +109,7 @@ func (i *httpClient) Exec(ctx context.Context, qry string) error {
 func (i *httpClient) runQuery(ctx context.Context, qry string) (string, error) {
 	ctx = tflog.SetField(ctx, "Query", qry)
 
-	req, err := http.NewRequest(http.MethodPost, i.baseUrl.String(), strings.NewReader(qry))
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, i.baseUrl.String(), strings.NewReader(qry))
 	if err != nil {
 		return "", errors.WithMessage(err, "error preparing HTTP request")
 	}

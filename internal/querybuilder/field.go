@@ -6,12 +6,14 @@ import (
 
 type Field interface {
 	ToString() Field
+	ToJSONString() Field
 	SQLDef() string
 }
 
 type field struct {
-	name     string
-	toString bool
+	name string
+	// function is the optional conversion function applied to the field.
+	function string
 }
 
 func NewField(name string) Field {
@@ -21,13 +23,18 @@ func NewField(name string) Field {
 }
 
 func (f *field) ToString() Field {
-	f.toString = true
+	f.function = "toString"
+	return f
+}
+
+func (f *field) ToJSONString() Field {
+	f.function = "toJSONString"
 	return f
 }
 
 func (f *field) SQLDef() string {
-	if f.toString {
-		return fmt.Sprintf("toString(%s) AS %s", backtick(f.name), backtick(f.name))
+	if f.function != "" {
+		return fmt.Sprintf("%s(%s) AS %s", f.function, backtick(f.name), backtick(f.name))
 	}
 	return backtick(f.name)
 }

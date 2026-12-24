@@ -18,6 +18,8 @@ type User struct {
 	SSLCertificateCN   string   `json:"-"`
 	SettingsProfile    string   `json:"-"`
 	SettingsProfiles   []string `json:"-"`
+	// AlreadyExisted is set by CreateUser when the user was already there and has been updated instead.
+	AlreadyExisted bool `json:"-"`
 }
 
 func (i *impl) resolveUserName(ctx context.Context, ref string, clusterName *string) (string, error) {
@@ -45,7 +47,14 @@ func (u *User) HasSettingProfile(profileName string) bool {
 	return false
 }
 
+// CreateUser creates the user. If a user with the same name already exists, it is updated to match the requested
+// authentication method, default role and settings profile, and AlreadyExisted is set in the returned value.
 func (i *impl) CreateUser(ctx context.Context, user User, clusterName *string) (*User, error) {
+	existing, err := i.GetUserByName(ctx, user.Name, clusterName)
+	if err != nil {
+		return nil, errors.WithMessage(err, "error checking if user already exists")
+	}
+
 	q := querybuilder.
 		NewCreateUser(user.Name).
 		WithCluster(clusterName)
@@ -75,7 +84,38 @@ func (i *impl) CreateUser(ctx context.Context, user User, clusterName *string) (
 		return nil, errors.WithMessage(err, "error running query")
 	}
 
-	return i.GetUserByName(ctx, user.Name, clusterName)
+	if existing != nil {
+		return i.adoptUser(ctx, user, clusterName)
+	}
+
+	created, err := i.GetUserByName(ctx, user.Name, clusterName)
+	if err != nil {
+		return nil, err
+	}
+	if created == nil {
+		return nil, errors.Errorf("user %q was created but was not found in system.users", user.Name)
+	}
+
+	return created, nil
+}
+
+// adoptUser applies the requested configuration to an existing user, which CREATE USER IF NOT EXISTS leaves untouched.
+func (i *impl) adoptUser(ctx context.Context, user User, clusterName *string) (*User, error) {
+	user.ID = user.Name
+	updated, err := i.UpdateUser(ctx, user, clusterName)
+	if err != nil {
+		return nil, errors.WithMessage(err, "error updating existing user")
+	}
+
+	if user.DefaultRole != "" {
+		_, err = i.GrantRole(ctx, GrantRole{RoleName: user.DefaultRole, GranteeUserName: &user.Name}, clusterName)
+		if err != nil {
+			return nil, errors.WithMessage(err, "error granting default role to existing user")
+		}
+	}
+
+	updated.AlreadyExisted = true
+	return updated, nil
 }
 
 func (i *impl) GetUserByName(ctx context.Context, name string, clusterName *string) (*User, error) {
@@ -201,6 +241,9 @@ func (i *impl) FindUserByName(ctx context.Context, name string, clusterName *str
 	return i.GetUserByName(ctx, name, clusterName)
 }
 
+// UpdateUser updates name, settings profile and authentication method of the user identified by user.ID.
+// The current authentication method can't be compared, so SSLCertificateCN or PasswordSha256Hash must only be set when
+// it has to be changed. DefaultRole is ignored: use GrantRole and RevokeGrantRole.
 func (i *impl) UpdateUser(ctx context.Context, user User, clusterName *string) (*User, error) {
 	currentName := user.ID
 	existing, err := i.GetUserByName(ctx, currentName, clusterName)
@@ -222,8 +265,9 @@ func (i *impl) UpdateUser(ctx context.Context, user User, clusterName *string) (
 		desiredProfile = &p
 	}
 
-	if !wantsRename && !wantsSettingsProfile {
-		// No changes (since we don't alter other props via ALTER yet)
+	wantsAuth := user.SSLCertificateCN != "" || user.PasswordSha256Hash != ""
+
+	if !wantsRename && !wantsSettingsProfile && !wantsAuth {
 		return existing, nil
 	}
 
@@ -233,6 +277,11 @@ func (i *impl) UpdateUser(ctx context.Context, user User, clusterName *string) (
 	}
 	if wantsSettingsProfile {
 		q = q.SetSettingsProfile(desiredProfile)
+	}
+	if user.SSLCertificateCN != "" {
+		q = q.IdentifiedWithSSLCertCN(user.SSLCertificateCN)
+	} else if user.PasswordSha256Hash != "" {
+		q = q.Identified(querybuilder.IdentificationSHA256Hash, user.PasswordSha256Hash)
 	}
 
 	sql, err := q.Build()

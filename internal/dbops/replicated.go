@@ -10,7 +10,15 @@ import (
 )
 
 // IsReplicatedStorage queries system tables and checks if the highest priority storage system for users and roles is 'replicated'.
+// It's part of the server configuration, so it is only queried once. Errors are not cached.
 func (i *impl) IsReplicatedStorage(ctx context.Context) (bool, error) {
+	i.replicatedStorageMu.Lock()
+	defer i.replicatedStorageMu.Unlock()
+
+	if i.replicatedStorage != nil {
+		return *i.replicatedStorage, nil
+	}
+
 	sql, err := querybuilder.
 		NewSelect([]querybuilder.Field{querybuilder.NewField("type"), querybuilder.NewField("precedence")}, "system.user_directories").
 		Where(querybuilder.WhereDiffers("type", "users_xml")).
@@ -43,5 +51,8 @@ func (i *impl) IsReplicatedStorage(ctx context.Context) (bool, error) {
 		return false, errors.WithMessage(err, "error running query")
 	}
 
-	return currentType == "replicated", nil
+	replicated := currentType == "replicated"
+	i.replicatedStorage = &replicated
+
+	return replicated, nil
 }

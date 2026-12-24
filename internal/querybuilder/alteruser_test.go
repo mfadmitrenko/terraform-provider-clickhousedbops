@@ -109,3 +109,69 @@ func Test_alterUserQueryBuilder_Build(t *testing.T) {
 		})
 	}
 }
+
+func Test_alterUserQueryBuilder_SetDefaultRoles(t *testing.T) {
+	tests := []struct {
+		name        string
+		roles       []string
+		clusterName *string
+		want        string
+	}{
+		{
+			name:  "Escapes role names",
+			roles: []string{"role1", "ro`le2"},
+			want:  "ALTER USER `foo` DEFAULT ROLE `role1`, `ro\\`le2`;",
+		},
+		{
+			name:        "On cluster",
+			roles:       []string{"role1"},
+			clusterName: strPtr("my-cluster"),
+			want:        "ALTER USER `foo` ON CLUSTER 'my-cluster' DEFAULT ROLE `role1`;",
+		},
+		{
+			name: "No roles",
+			want: "ALTER USER `foo` DEFAULT ROLE NONE;",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := NewAlterUser("foo").WithCluster(tt.clusterName).SetDefaultRoles(tt.roles).Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Errorf("Build() got = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+func Test_alterUserQueryBuilder_Identified(t *testing.T) {
+	tests := []struct {
+		name string
+		q    AlterUserQueryBuilder
+		want string
+	}{
+		{
+			name: "SSL certificate with rename on cluster",
+			q:    NewAlterUser("foo").RenameTo(strPtr("bar")).WithCluster(strPtr("cluster1")).IdentifiedWithSSLCertCN("cn"),
+			want: "ALTER USER `foo` RENAME TO `bar` ON CLUSTER 'cluster1' IDENTIFIED WITH ssl_certificate CN 'cn';",
+		},
+		{
+			name: "Password with settings profile",
+			q:    NewAlterUser("foo").Identified(IdentificationSHA256Hash, "abc").SetSettingsProfile(strPtr("p")),
+			want: "ALTER USER `foo` IDENTIFIED WITH sha256_hash BY 'abc' SETTINGS PROFILE 'p';",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := tt.q.Build()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != tt.want {
+				t.Errorf("Build() got = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
